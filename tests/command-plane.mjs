@@ -29,6 +29,7 @@ mkdirSync(root, { recursive: true });
 const { apply, name: pluginName, inject } = await import("../lib/index.js");
 const { loadManifest } = await import("../lib/core/manifest.js");
 const { hiddenZone, backupsDir } = await import("../lib/core/paths.js");
+const { readProgress } = await import("../lib/core/progress.js");
 
 let passed = 0;
 let failed = 0;
@@ -109,15 +110,32 @@ check("the command is named /skill", fakeCtx.definition?.name === "skill");
 check("it advertises an input hint", typeof fakeCtx.definition?.input?.hint === "string" && fakeCtx.definition.input.hint.includes("doctor"));
 check("it records the raw input (so /skill list is auditable)", fakeCtx.definition?.recordInput === true);
 
-/** Run one `/skill ...` invocation exactly as the dispatcher would. */
-const run = (rawInput) =>
-	fakeCtx.definition.handler({
+/**
+ * Run one `/skill ...` invocation exactly as the dispatcher would.
+ *
+ * Every invocation is also checked against the page-overlay record: a blank session renders
+ * no command node, so a result that is not recorded is a result the user never sees. This
+ * assertion runs for EVERY subcommand, flag and error path below — that is the point.
+ */
+const run = async (rawInput) => {
+	const result = await fakeCtx.definition.handler({
 		commandId: "cmd-1",
 		agent: { id: "agent-1", session: { header: { cwd: scratch } } },
 		rawInput,
 		attachments: [],
 		signal: new AbortController().signal,
 	});
+	const record = readProgress();
+	check(
+		`/skill ${rawInput || "(no args)"} is reported to the page overlay`,
+		record.kind === "command" &&
+			record.ok === (result.kind === "success") &&
+			typeof record.message === "string" &&
+			record.message.length > 0,
+		`kind=${record.kind} ok=${record.ok} message=${String(record.message ?? "").slice(0, 60)}`,
+	);
+	return result;
+};
 
 // ---------------------------------------------------------------- list / search
 console.log("\nlist and search");
@@ -135,6 +153,16 @@ console.log("\nlist and search");
 
 	const listed = await run("list");
 	check("list shows the installed skill", /alpha-one/.test(listed.text));
+	// The page overlay reads this record: a blank session renders no command node, so the
+	// result would otherwise be invisible (the reported "no reaction" symptom).
+	const listedProgress = readProgress();
+	check(
+		"a settled /skill result is recorded for the page overlay",
+		listedProgress.kind === "command" && listedProgress.ok === true,
+		`${listedProgress.kind}/${listedProgress.ok}`,
+	);
+	check("the recorded result carries the list text", String(listedProgress.message).includes("alpha-one"));
+	check("the recorded result names the invocation", /list/.test(String(listedProgress.detail)), String(listedProgress.detail));
 	check("list marks it visible to the model", /目录可见 in-catalog/.test(listed.text), listed.text);
 	check("list shows a CRLF skill's description intact", /First command-plane skill/.test(listed.text));
 
@@ -143,6 +171,11 @@ console.log("\nlist and search");
 	const none = await run("search zzz-nothing");
 	check("search reports zero matches without failing", none.kind === "success" && /matches: 0/.test(none.text), none.text);
 	const noQuery = await run("search");
+	check(
+		"an error result is recorded as failed",
+		readProgress().kind === "command" && readProgress().ok === false,
+		`${readProgress().kind}/${readProgress().ok}`,
+	);
 	check("search without a query is an error with usage", noQuery.kind === "error" && /usage/i.test(noQuery.text));
 }
 
@@ -329,6 +362,36 @@ console.log("\nsubcommand aliases");
 	check("v is an alias for verify", aliasedVerify.kind === "success" && /clean|modified/.test(aliasedVerify.text), aliasedVerify.text);
 	const unknownAlias = await run("zzz");
 	check("an unknown alias still reports usage", unknownAlias.kind === "error" && /usage/i.test(unknownAlias.text), unknownAlias.text);
+}
+
+// ---------------------------------------------------------------- update / purge / default
+console.log("\nupdate, purge and the default subcommand");
+{
+	// Every one of these also asserts the page-overlay record via `run()`.
+	const defaulted = await run("");
+	check("no arguments falls back to list", defaulted.kind === "success" && /skills:/.test(defaulted.text), defaulted.text);
+
+	// `update` became an alias of `check-updates`: it reports whether linked/remote skills
+	// have upstream commits. The scratch root has no linked skill, so the honest answer is
+	// "nothing to check" — not the old "update is out of scope" line.
+	const update = await run("update");
+	check(
+		"update is an alias of check-updates",
+		update.kind === "success" && /没有可检测的技能|没有发现可更新|nothing to check|no updates found/i.test(update.text),
+		update.text,
+	);
+	const checkUpdates = await run("check-updates");
+	check(
+		"check-updates reports when there is nothing to check",
+		checkUpdates.kind === "success" && /没有可检测的技能|没有发现可更新|nothing to check|no updates found/i.test(checkUpdates.text),
+		checkUpdates.text,
+	);
+
+	const purgeTarget = bundle(join(scratch, "incoming", "purge-me"), "purge-me", "Removed with --purge");
+	await run(`install ${purgeTarget}`);
+	const purged = await run("remove purge-me --purge");
+	check("remove --purge reports the purge", purged.kind === "success" && /purged/.test(purged.text), purged.text);
+	check("remove --purge deletes the skill", !existsSync(join(root, "purge-me")));
 }
 
 // ---------------------------------------------------------------- misc / errors

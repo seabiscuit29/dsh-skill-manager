@@ -1,7 +1,7 @@
 {
     "name":  "dsh-skill-manager",
-    "version":  "0.1.15",
-    "description":  "Local skill manager for DeepSeek Harness: list \u0026 search, enable/disable and uninstall installed skills, from the /skill command and the Settings - Skills page.",
+    "version":  "0.1.20",
+    "description":  "Local skill manager for DeepSeek Harness: list \u0026 search, enable/disable and uninstall installed skills, from the /skill command and the Skills page in the left sidebar.",
     "type":  "module",
     "main":  "lib/index.js",
     "exports":  {

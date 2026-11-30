@@ -831,9 +831,11 @@ if (!existsSync(profilePkgFile)) {
 
 	collectLayer("profile cordis.patch.yml", join(PROFILE_DIR, "cordis.patch.yml"));
 
-	// The Settings - Skills section must have exactly one owner.
+	// The plugin used to claim `settings.section id=skills`. Since 2026-11-29 the page
+	// lives in the sidebar, so the retired read-only package can coexist — but its seat
+	// would reappear inside Settings, which is worth saying out loud rather than failing.
 	if (dependencies.includes("@deepseek-ai/dsh-client-ui-settings-skills") && dependencies.includes("dsh-skill-manager")) {
-		fail('both the retired read-only Skills page and the new plugin are installed: they claim the same settings.section id "skills"');
+		note('the retired read-only Skills settings page is also installed: Settings will show a read-only 技能 分区 next to the sidebar page');
 	}
 	note(`appended entry ids total: ${appendedIds.size}`);
 

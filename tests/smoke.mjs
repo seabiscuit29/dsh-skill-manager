@@ -41,6 +41,7 @@ const { loadManifest } = await import("../lib/core/manifest.js");
 const { validateSkill } = await import("../lib/core/validate.js");
 const { hiddenZone, backupsDir } = await import("../lib/core/paths.js");
 const { lockHolder, processStart: processStartForTest } = await import("../lib/core/lock.js");
+const { beginOperation, updateOperation, finishOperation, readProgress, recordCommand } = await import("../lib/core/progress.js");
 const { migrateAll, migrateSkill, migrationVerdicts, scanMigratable, unmigratableReason } = await import(
 	"../lib/core/migrate.js"
 );
@@ -799,6 +800,72 @@ console.log("\ndsh runtime self-report");
 	// either it finds a real installation or it reports unknown — never a throw.
 	const discovered = dshRuntime();
 	check("discovery never throws and reports a shape", typeof discovered === "object" && "verified" in discovered);
+}
+
+console.log("\noperation progress");
+{
+	// The page shows this record in a root-level overlay, so an install started from the
+	// home page (no chat node to render a result card) still has visible feedback.
+	const before = readProgress();
+	check("an idle record has no running operation", before.running === false);
+
+	const seq = beginOperation("install", "github:owner/repo#main");
+	let snapshot = readProgress();
+	check("beginning an operation marks it running", snapshot.running === true && snapshot.seq === seq);
+	check("the operation keeps what it is installing", snapshot.detail === "github:owner/repo#main");
+
+	updateOperation("fetch", "git clone https://github.com/owner/repo.git#main");
+	snapshot = readProgress();
+	check("a phase update replaces the phase", snapshot.phase === "fetch");
+	check("a phase update carries its detail", String(snapshot.detail).includes("git clone"));
+
+	finishOperation(true, "installed \"demo\"");
+	snapshot = readProgress();
+	check("finishing clears running", snapshot.running === false && snapshot.done === true);
+	check("a successful finish keeps its message", snapshot.ok === true && snapshot.message.includes("installed"));
+
+	// A late error must not rewrite an outcome that was already reported.
+	finishOperation(false, "late failure");
+	check("a finished record cannot be rewritten", readProgress().ok === true);
+
+	const next = beginOperation("install", "local:/tmp/demo");
+	check("a new operation gets a higher sequence", next > seq);
+	finishOperation(false, "boom");
+	check("a failed operation is reported as failed", readProgress().ok === false && readProgress().done === true);
+
+	// A settled command result is recorded too: on a blank session the page renders no
+	// command node, so this record is the only place `/skill list` can be read.
+	recordCommand({ command: "skill", args: " list", kind: "success", text: "skills: 2\n  alpha\n  beta" });
+	let commandRecord = readProgress();
+	check("a command result is recorded", commandRecord.kind === "command" && commandRecord.operation === "skill");
+	check("a command result keeps its text", commandRecord.message.includes("skills: 2"));
+	check("a command result keeps its arguments", commandRecord.detail === "list", String(commandRecord.detail));
+	check("a command result is settled, not running", commandRecord.running === false && commandRecord.done === true);
+	finishOperation(false, "must not rewrite a command record");
+	commandRecord = readProgress();
+	check("an operation guard cannot rewrite a command record", commandRecord.ok === true);
+	recordCommand({ command: "skill", args: " bogus", kind: "error", text: "unknown subcommand" });
+	check("a failed command result is recorded as failed", readProgress().ok === false);
+}
+
+console.log("\ninstall records progress");
+{
+	// End to end through the real install path: the leave-behind record is what the overlay
+	// polls, so this is the actual contract, not just the store's own unit behaviour.
+	const source = join(scratch, "progress-source");
+	mkdirSync(source, { recursive: true });
+	writeFileSync(
+		join(source, "SKILL.md"),
+		"---\nname: progress-demo\ndescription: installed to prove progress is recorded\n---\n\nBody\n",
+		"utf8",
+	);
+	const result = await installSkill(source);
+	const snapshot = readProgress();
+	check("installing still succeeds", result.ok === true);
+	check("the install is recorded as the last operation", snapshot.operation === "install");
+	check("the record names the installed skill", String(snapshot.detail).includes("progress-source") || String(snapshot.message).includes("progress-demo"));
+	check("the record ends finished and successful", snapshot.running === false && snapshot.ok === true);
+	check("the record carries the final message", typeof snapshot.message === "string" && snapshot.message.length > 0);
 }
 
 console.log("\ndoctor");

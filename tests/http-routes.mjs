@@ -27,6 +27,7 @@ mkdirSync(foreign, { recursive: true });
 
 const { mountSkillRoutes } = await import("../lib/http.js");
 const { installSkill } = await import("../lib/core/install.js");
+const { recordCommand } = await import("../lib/core/progress.js");
 
 let passed = 0;
 let failed = 0;
@@ -136,7 +137,7 @@ await installSkill(bundle(join(scratch, "incoming", "installed-one"), "installed
 
 console.log("route registration");
 {
-	check("mounting registers exactly the documented routes", routes.size === 7, [...routes.keys()].join(", "));
+	check("mounting registers exactly the documented routes", routes.size === 8, [...routes.keys()].join(", "));
 	check(
 		"every route is an exact path under /dsh-skills",
 		[...routes.values()].every((route) => route.kind === "exact" && route.path.startsWith("/dsh-skills/")),
@@ -181,6 +182,30 @@ console.log("\nGET /doctor");
 	check("doctor answers 200", response.statusCode === 200);
 	check("doctor reports the root and counts", typeof payload.rootExists === "boolean" && typeof payload.liveCount === "number");
 	check("doctor reports broken symlinks (new in 0.1.7)", Array.isArray(payload.brokenSymlinks));
+}
+
+console.log("\nGET /progress");
+{
+	// The fixture above installed a skill through the real install path, so the record is
+	// that operation. The client polls this route from the root overlay; it must answer
+	// without touching files and expose the whole record plus the derived `running` flag.
+	const response = await call("/progress");
+	const payload = response.json ?? {};
+	check("progress answers 200", response.statusCode === 200);
+	check("progress reports ok", payload.ok === true);
+	check("progress names the last operation", payload.operation === "install", String(payload.operation));
+	check("progress is finished after the fixture install", payload.running === false && payload.done === true);
+	check("progress carries a phase and a start time", typeof payload.phase === "string" && typeof payload.startedAt === "number");
+	check("progress carries the result message", typeof payload.message === "string" && payload.message.length > 0);
+	check("progress carries a sequence number", typeof payload.seq === "number" && payload.seq > 0);
+
+	// A settled /skill result replaces the operation record; the page overlay renders it as
+	// the answer (blank sessions render no command node, so this is the only surface).
+	recordCommand({ command: "skill", args: " list", kind: "success", text: "skills: 2\n  alpha\n  beta" });
+	const after = (await call("/progress")).json ?? {};
+	check("a command result is served by the progress route", after.kind === "command" && after.ok === true);
+	check("a command result keeps its text", String(after.message).includes("skills: 2"));
+	check("a command result keeps its arguments", /list/.test(String(after.detail)), String(after.detail));
 }
 
 console.log("\nGET /verify");
@@ -271,7 +296,7 @@ console.log("\nteardown");
 	check("the disposed mount removed every route", typeof disposer === "function");
 	disposer();
 	check("no routes remain registered", routes.size === 0, [...routes.keys()].join(", "));
-	check("the disposer reported each removal", removed.length === 7, String(removed.length));
+	check("the disposer reported each removal", removed.length === 8, String(removed.length));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -104,7 +104,7 @@ try {
 } catch (error) {
 	check("factory executes without throwing", false, `${error.constructor.name}: ${error.message}`);
 	console.log(`\n${passed} passed, ${failed} failed`);
-	console.log("This is the failure mode that breaks the Settings - Skills page after a restart.");
+	console.log("This is the failure mode that breaks the Skills page after a restart.");
 	process.exit(1);
 }
 check("factory executes without throwing", true);
@@ -132,7 +132,15 @@ const ctxStub = {
 	},
 	slots: {
 		inject: (slotName, callback) => {
-			callback();
+			// The host drives an inject callback to completion: a plain return is the
+			// registration, and the `main` slot registers through a generator, so the
+			// stub has to drain it the same way before assertions run.
+			const result = callback();
+			if (result !== null && typeof result === "object" && typeof result[Symbol.iterator] === "function") {
+				for (const _ of result) {
+					// draining the generator is what runs ctx.slots.register inside it
+				}
+			}
 			return () => {};
 		},
 		register: (descriptor, component) => {
@@ -148,10 +156,31 @@ try {
 	check("apply() runs against a stub client context", false, `${error.constructor.name}: ${error.message}`);
 }
 
-const section = registrations.find((entry) => entry.descriptor?.name === "settings.section");
-check("registers a settings.section", section !== undefined);
-check("section id is the existing Skills seat", section?.descriptor?.id === "skills", String(section?.descriptor?.id));
-check("section order is 16", section?.descriptor?.order === 16, String(section?.descriptor?.order));
+const rail = registrations.find((entry) => entry.descriptor?.name === "sidebar.panellist");
+check("registers a sidebar.panellist row", rail !== undefined);
+check("rail id pairs with the main panel key", rail?.descriptor?.id === "skills", String(rail?.descriptor?.id));
+// Strictly between the plugins row (order 0) and the service dashboard (order 1): equal to
+// the dashboard, registration order decided against us and the row sank below it.
+check(
+	"rail order puts skills between plugins and the dashboard",
+	typeof rail?.descriptor?.order === "number" && rail.descriptor.order > 0 && rail.descriptor.order < 1,
+	String(rail?.descriptor?.order),
+);
+check("rail row carries a label thunk", typeof rail?.descriptor?.label === "function", String(typeof rail?.descriptor?.label));
+const page = registrations.find(
+	(entry) => entry.descriptor?.name === "main" && entry.descriptor?.key === rail?.descriptor?.id,
+);
+check("registers the matching main page", page !== undefined);
+check("main page is a component function", typeof page?.component === "function", String(typeof page?.component));
+check(
+	"no longer registers a settings.section",
+	registrations.every((entry) => entry.descriptor?.name !== "settings.section"),
+);
+check(
+	"the /skill card and progress overlay still register",
+	registrations.some((entry) => entry.descriptor?.name === "conversation.chat.commandview") &&
+		registrations.some((entry) => entry.descriptor?.name === "shell.overlay"),
+);
 
 // The result card: dsh's generic card truncates the outcome to one line, so the plugin
 // supplies its own card for `/skill` through the chat's keyed command-view slot.
@@ -192,6 +221,158 @@ try {
 	check("the card renders without throwing", false, `${error.constructor.name}: ${error.message}`);
 }
 
+// The global progress overlay: root-scoped, so an install started from the home page (where
+// no chat node exists to render the card above) still shows phases and the result.
+const overlay = registrations.find((entry) => entry.descriptor?.name === "shell.overlay");
+check("registers a global progress overlay", overlay !== undefined);
+check(
+	"the overlay is a list entry with an id",
+	typeof overlay?.descriptor?.id === "string" && overlay.descriptor.id !== "",
+	String(overlay?.descriptor?.id),
+);
+check(
+	"the overlay declares the plugin locale namespace",
+	overlay?.descriptor?.locale === "settings.skills",
+	String(overlay?.descriptor?.locale),
+);
+if (overlay !== undefined) {
+	try {
+		const idleTree = overlay.component({ t: (key) => key });
+		check("the overlay renders nothing while idle", idleTree === null, String(idleTree));
+	} catch (error) {
+		check("the overlay renders without throwing", false, `${error.constructor.name}: ${error.message}`);
+	}
+
+	// An idle payload still carries the last sequence number (so the client can tell a new
+	// operation from an old one), but it is NOT a record: it must not draw an empty card —
+	// otherwise a page reload would replay an expired operation as "finished".
+	try {
+		stateSeeds = [{ seq: 5, running: false }, 0];
+		const expiredTree = overlay.component({ t: (key) => key });
+		stateSeeds = null;
+		check("an idle payload with an old sequence renders nothing", expiredTree === null, String(expiredTree));
+	} catch (error) {
+		stateSeeds = null;
+		check("an idle payload renders without throwing", false, `${error.constructor.name}: ${error.message}`);
+	}
+
+	// Running: phase, detail, elapsed time and the indeterminate bar must all be present —
+	// this is the state the home page shows while `git clone` runs.
+	try {
+		stateSeeds = [
+			{
+				seq: 7,
+				running: true,
+				operation: "install",
+				phase: "fetch",
+				detail: "git clone https://github.com/owner/repo.git#main",
+				startedAt: Date.now() - 3000,
+				done: false,
+				ok: null,
+				message: null,
+			},
+			0,
+		];
+		const runningTree = JSON.stringify(overlay.component({ t: (key) => key }));
+		stateSeeds = null;
+		check("the running overlay is marked running", runningTree.includes('"data-state":"running"'));
+		check("the running overlay names the phase", runningTree.includes("progressPhaseFetch"), runningTree.slice(0, 200));
+		check("the running overlay carries the detail", runningTree.includes("git clone"), runningTree.slice(0, 240));
+		check("the running overlay renders the progress bar", runningTree.includes("dshsm_progressBar"));
+		check("the running overlay shows elapsed seconds", /"children":"[0-9]+s"/.test(runningTree), runningTree.slice(0, 200));
+	} catch (error) {
+		stateSeeds = null;
+		check("the running overlay renders without throwing", false, `${error.constructor.name}: ${error.message}`);
+	}
+
+	// Finished: the result message is the point — a silent success is what the home page
+	// used to show instead of an outcome.
+	try {
+		stateSeeds = [
+			{
+				seq: 8,
+				running: false,
+				operation: "install",
+				phase: "done",
+				detail: "progress-demo",
+				startedAt: Date.now() - 5000,
+				done: true,
+				ok: true,
+				message: 'installed "progress-demo" — visible from the next turn',
+			},
+			0,
+		];
+		const doneTree = JSON.stringify(overlay.component({ t: (key) => key }));
+		stateSeeds = null;
+		check("a successful overlay is marked ok", doneTree.includes('"data-state":"ok"'));
+		check("a successful overlay shows the result message", doneTree.includes("installed \\\"progress-demo\\\""), doneTree.slice(0, 240));
+		check("a finished overlay offers a dismiss button", doneTree.includes("dshsm_progressClose"));
+	} catch (error) {
+		stateSeeds = null;
+		check("the finished overlay renders without throwing", false, `${error.constructor.name}: ${error.message}`);
+	}
+
+	// A settled command result (`kind: "command"`) is content, not a status line: the card
+	// renders the full answer in a scrollable pre and must not auto-hide (the user reads it).
+	try {
+		stateSeeds = [
+			{
+				seq: 10,
+				kind: "command",
+				running: false,
+				operation: "skill",
+				phase: "done",
+				detail: "list",
+				startedAt: Date.now() - 1000,
+				done: true,
+				ok: true,
+				message: "技能 skills: 2\n  alpha\n  beta",
+			},
+			0,
+		];
+		const commandTree = JSON.stringify(overlay.component({ t: (key) => key }));
+		stateSeeds = null;
+		check("a command result is marked as a command", commandTree.includes('"data-kind":"command"'));
+		check("a command result renders its text in a pre", commandTree.includes("dshsm_progressBody") && commandTree.includes("skills: 2"));
+		check("a command result names the invocation", commandTree.includes("/skill list"), commandTree.slice(0, 240));
+		check("a command result is titled as a result", commandTree.includes("progressCommandDone"));
+		// Placement regression: the card belonged to the header band and covered the title.
+		check(
+			"the card is anchored above the composer, not over the header",
+			commandTree.includes('"bottom":"140px"') && !commandTree.includes('"top":"56px"'),
+			commandTree.slice(0, 200),
+		);
+	} catch (error) {
+		stateSeeds = null;
+		check("the command result renders without throwing", false, `${error.constructor.name}: ${error.message}`);
+	}
+
+	// Failure stays visible with the reason.
+	try {
+		stateSeeds = [
+			{
+				seq: 9,
+				running: false,
+				operation: "install",
+				phase: "failed",
+				detail: "github:owner/repo#main",
+				startedAt: Date.now() - 2000,
+				done: true,
+				ok: false,
+				message: "git needs credentials for https://example.invalid/repo.git",
+			},
+			0,
+		];
+		const failedTree = JSON.stringify(overlay.component({ t: (key) => key }));
+		stateSeeds = null;
+		check("a failed overlay is marked error", failedTree.includes('"data-state":"error"'));
+		check("a failed overlay shows the reason", failedTree.includes("needs credentials"), failedTree.slice(0, 240));
+	} catch (error) {
+		stateSeeds = null;
+		check("the failed overlay renders without throwing", false, `${error.constructor.name}: ${error.message}`);
+	}
+}
+
 check("dictionaries registered for the namespace", dictionaries.length > 0);
 check(
 	"zh and en dictionaries both present",
@@ -210,9 +391,23 @@ check(
 
 // ---------------------------------------------------------------- 4. render once
 // Catches render-path typos (the component body runs end to end with stub hooks).
-if (section !== undefined) {
+/**
+ * Render a registered component the way the host would. There is no React
+ * renderer in this stub, so a page wrapper that returns `<SkillsSection t=… />`
+ * as an element is invoked one level down — otherwise the section body (and its
+ * hooks) would never run and the semantics checks below would compare empty trees.
+ */
+function renderOne(component, props) {
+	const tree = component(props);
+	const child = tree?.props?.children;
+	if (child !== null && typeof child === "object" && typeof child.type === "function") {
+		return child.type(child.props ?? {});
+	}
+	return tree;
+}
+if (page !== undefined) {
 	try {
-		const tree = section.component({ t: (key) => key });
+		const tree = renderOne(page.component, { t: (key) => key });
 		check("component renders without throwing", tree !== undefined);
 	} catch (error) {
 		check("component renders without throwing", false, `${error.constructor.name}: ${error.message}`);
@@ -236,7 +431,7 @@ function collect(node, predicate, out = []) {
 	return out;
 }
 
-if (section !== undefined) {
+if (page !== undefined) {
 	/** One row fixture carrying the fields the card reads. */
 	const row = (name, state) => ({
 		name,
@@ -255,7 +450,7 @@ if (section !== undefined) {
 		notes: [],
 	});
 	stateSeeds = [{ status: "ready", rows: [row("alpha-on", "enabled"), row("beta-off", "disabled")] }];
-	const tree = section.component({ t: (key) => key });
+	const tree = renderOne(page.component, { t: (key) => key });
 	stateSeeds = null;
 
 	const cards = collect(tree, (node) => node.props?.["data-skill"] !== undefined);
@@ -293,7 +488,7 @@ if (section !== undefined) {
 			],
 		},
 	];
-	const outsideTree = section.component({ t: (key) => key });
+	const outsideTree = renderOne(page.component, { t: (key) => key });
 	stateSeeds = null;
 	const outsideCard = collect(outsideTree, (node) => node.props?.["data-skill"] !== undefined)[0];
 	const outsideTexts = textsOf(outsideCard);
@@ -321,7 +516,7 @@ if (section !== undefined) {
 				],
 			},
 		];
-		const tree = section.component({ t: (key) => key });
+		const tree = renderOne(page.component, { t: (key) => key });
 		stateSeeds = null;
 		return tree;
 	})();

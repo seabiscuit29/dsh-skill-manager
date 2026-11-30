@@ -5,7 +5,7 @@ DSH 已安装技能的管理器：**查询（含本地搜索）、启用/禁用�
 
 A local manager for skills already installed in a DeepSeek Harness deployment:
 list & search, enable/disable and remove — from the `/skill` command group and
-from **设置 → 技能**. It deliberately does not search the internet for skills.
+from the **技能** page in the left sidebar. It deliberately does not search the internet for skills.
 
 ## 功能 / What it does
 
@@ -18,8 +18,17 @@ from **设置 → 技能**. It deliberately does not search the internet for ski
 | 迁移其他根的技能 | `/skill migrate [<name>] [--dry-run]` | 其他根只读卡片的「迁移」（迁入受管根后即可禁用/卸载） |
 | 本地完整性校验 | `/skill verify [<name>]` | — |
 | 诊断 | `/skill doctor` | —（技能根/隐藏区/清单/未入账/缺失/其他根 + **接线状态** + **客户端契约自检**） |
-| 安装（命令侧） | `/skill install <spec> [--force]` | 页面**不提供**安装入口 |
+| 安装（命令侧） | `/skill install <spec> [--force]` | 页面**不提供**安装入口；安装期间在**任意页面**（含首页）显示进度浮层 |
 | 更新 | 暂不支持（近期范围外） | — |
+
+> **全局进度与结果浮层**：`/skill` 的进度**和结果**原本只在**已渲染的对话**里出现
+> （`conversation.chat.commandview`）。从首页（空态、没有 command 节点）执行时，
+> 命令其实已经跑完 —— 会话日志里有 `command/done` 与 22 个技能 —— 但页面**完全没有反馈**。
+> 现在 host 把活动记录在 `/dsh-skills/progress`，客户端在 root 级 `shell.overlay`
+> 渲染浮动卡片（任意页面都可见，包括首页）：
+> - **安装**：拉取 → 校验 → 检查已装 → 写入 → 记账，实时显示阶段与耗时；成功 8 秒后收起，失败保留；
+> - **任意 `/skill` 命令结果**（`list`、`doctor`、`verify` …）：完整文本在可滚动的等宽块里，
+>   30 秒后收起或手动关闭 —— 这是空白会话里唯一能看到结果的地方。
 
 ### `/skill install` 的 spec 语法 / Accepted source specs
 
@@ -50,7 +59,7 @@ https://github.com/owner/repo.git#main/skills/my-skill
 
 - 多行结果**默认展开**，等宽字体、限高 360px、可滚动；
 - 点标题栏可折叠/展开；错误结果显示为红色；
-- 若某个 dsh 版本不再提供该 slot，卡片注册会被安全跳过（设置页不受影响），此时仍可用 dsh
+- 若某个 dsh 版本不再提供该 slot，卡片注册会被安全跳过（技能页不受影响），此时仍可用 dsh
   原生卡片：点击卡片可展开全文。
 
 ### 子命令别名 / Subcommand aliases
@@ -70,9 +79,10 @@ a=adopt     doc/diag=doctor  v=verify          m=migrate
 
 ## 它长什么样 / What the page looks like
 
-![设置 → 技能：同一技能的启用/禁用两态对照、列表其余状态、控件注解与徽标图例](docs/images/skills-page.png)
+![技能页：同一技能的启用/禁用两态对照、列表其余状态、控件注解与徽标图例](docs/images/skills-page.png)
 
-页面沿用 DSH 设置面板的「技能」席位。三条交互规则：
+页面自 **2026-11-29** 起挂在左侧栏一级入口 **技能**（插件 → 技能 → 服务看板 → 插件原理 → 定时任务），
+设计、功能与设置页时期完全一致，只是换了座位；设置页不再有「技能」分区。三条交互规则：
 
 - **状态用文字描述**：绿点＝已启用、灰点＝已禁用——它只说明"现在是什么状态"，不是控件；
 - **按钮描述动作**：已启用→「禁用」，已禁用→「启用」；另有「删除」（内联二次确认）、「收编」（未入账行）、「迁移」（其他根只读行）；
@@ -88,7 +98,7 @@ flowchart TB
   subgraph ENTRIES["两个入口，共用同一套实现"]
     direction LR
     CMD["/skill 命令<br/>list · search · disable · enable · remove<br/>adopt · migrate · verify · doctor · install"]
-    PAGE["设置 → 技能 页面<br/>搜索 · 状态/动作按钮 · 删除 · 收编 · 迁移"]
+    PAGE["左侧栏「技能」页<br/>搜索 · 状态/动作按钮 · 删除 · 收编 · 迁移"]
   end
   CORE["lib/core/*<br/>镜像校验 · 原子落位 · 备份 · 清单 · 单机锁"]
   subgraph HOME["~/.dsh"]
@@ -204,11 +214,11 @@ dsh-skill-manager/
 ├── package.json          dsh.bundle.patch + dsh.client{platform:"web"}（双半区）
 ├── cordis.patch.yml      包内自挂载
 ├── lib/
-│   ├── index.js          宿主：/skill 命令组 + 路由挂载 + 接线记录 + 图标自愈
+│   ├── index.js          宿主：/skill 命令组 + 路由挂载 + 接线记录
 │   ├── http.js           /dsh-skills/* 本地路由（同源校验 + 4 KiB body 上限）
-│   ├── navicon.js        设置页「技能」图标自愈补丁
+│   ├── navicon.js        旧设置页图标自愈补丁（已停用，保留给历史测试）
 │   ├── selfcheck.js      客户端契约自检（doctor 消费）
-│   ├── client.js         浏览器半区：设置 → 技能 页面
+│   ├── client.js         浏览器半区：左侧栏「技能」页面
 │   └── core/             唯一实现（命令与页面共用）
 │       ├── paths.js  fsutil.js  lock.js  manifest.js
 │       ├── source.js  validate.js  scan.js
