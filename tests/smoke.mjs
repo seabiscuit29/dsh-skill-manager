@@ -5,6 +5,7 @@
 //   DSH_SKILL_MANAGER_SKILLS_ROOT / DSH_SKILL_MANAGER_MANIFEST_FILE
 //
 // Usage: node tests/smoke.mjs
+import { execFileSync } from "node:child_process";
 import {
 	copyFileSync,
 	existsSync,
@@ -13,6 +14,7 @@ import {
 	readFileSync,
 	readlinkSync,
 	readdirSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -44,6 +46,14 @@ const { migrateAll, migrateSkill, migrationVerdicts, scanMigratable, unmigratabl
 );
 const { observeCatalog, catalogUsable } = await import("../lib/core/catalog.js");
 const { formatRows } = await import("../lib/core/report.js");
+const { isLink, linkTarget } = await import("../lib/core/fsutil.js");
+const { checkUpdates } = await import("../lib/core/updates.js");
+
+/** Run one git command with a fixed identity, so the test never depends on user config. */
+function runGit(args, cwd) {
+	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+const GIT_ID = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"];
 
 let passed = 0;
 let failed = 0;
@@ -194,6 +204,92 @@ console.log("\ninstall");
 
 	const forced = await installSkill(other, { force: true });
 	check("--force replaces it and keeps a backup", forced.ok && existsSync(backupsDir()));
+}
+
+console.log("\nlink mode");
+{
+	// The whole point of link mode: the skill root holds a LINK, the source stays the
+	// source. Every assertion below is about the two never being confused.
+	const source = join(scratch, "repos", "delta");
+	mkdirSync(source, { recursive: true });
+	writeFileSync(
+		join(source, "SKILL.md"),
+		"---\nname: delta\ndescription: Delta linked from its own repo\n---\n\nBody v1\n",
+		"utf8",
+	);
+	const sourceReal = realpathSync(source);
+
+	const linked = await installSkill(source, { mode: "link" });
+	check("link install succeeds", linked.ok === true && linked.mode === "link", JSON.stringify(linked));
+	const entryPath = join(root, "delta");
+	check("root entry is a link", isLink(entryPath));
+	check("link points at the source", linkTarget(entryPath) === sourceReal, `${linkTarget(entryPath)} != ${sourceReal}`);
+	const linkedEntry = loadManifest().skills.delta;
+	check(
+		"ledger records mode and linkTarget",
+		linkedEntry?.mode === "link" && linkedEntry?.linkTarget === sourceReal,
+		JSON.stringify(linkedEntry),
+	);
+	check("the source itself is untouched", existsSync(join(source, "SKILL.md")));
+	check("verify is clean right after a link install", verifySkill("delta").clean === true);
+
+	// Editing the SOURCE has to be visible through the link AND has to make verify speak
+	// up: a hash taken at install time would otherwise claim a clean tree forever.
+	writeFileSync(
+		join(source, "SKILL.md"),
+		"---\nname: delta\ndescription: Delta linked from its own repo\n---\n\nBody v2\n",
+		"utf8",
+	);
+	check("the edit shows up through the link", readFileSync(join(entryPath, "SKILL.md"), "utf8").includes("Body v2"));
+	const edited = verifySkill("delta");
+	check(
+		"verify reports the source edit",
+		edited.ok === true && edited.clean === false && edited.modified.includes("SKILL.md"),
+		JSON.stringify(edited),
+	);
+
+	const reforced = await installSkill(source, { mode: "link", force: true });
+	check("--force reinstall keeps the source", reforced.ok === true && existsSync(join(source, "SKILL.md")));
+
+	let refused = "no error";
+	try {
+		await installSkill("github:owner/repo", { mode: "link" });
+	} catch (error) {
+		refused = error.message;
+	}
+	check("link mode refuses a git source", /local/i.test(refused), refused);
+
+	await setSkillEnabled("delta", false);
+	check("disabling moves the LINK, not the source", !existsSync(entryPath) && isLink(join(hiddenZone(), "delta")));
+	check("the source survives a disable", existsSync(join(source, "SKILL.md")));
+	await setSkillEnabled("delta", true);
+	check("enabling brings the link back", isLink(entryPath) && linkTarget(entryPath) === sourceReal);
+
+	const removedLink = await removeSkill("delta");
+	check("remove reports a link removal", removedLink.ok === true && removedLink.link === true, JSON.stringify(removedLink));
+	check("the link is gone", isLink(entryPath) === false && existsSync(entryPath) === false);
+	check("the source survives a remove", existsSync(join(source, "SKILL.md")));
+	check("the ledger entry is gone after a link remove", loadManifest().skills.delta === undefined);
+
+	// A source that disappears must be reported as a missing target — not as a generic
+	// "files missing", and remove must still be able to clean the dangling link up.
+	const gone = join(scratch, "repos", "epsilon");
+	mkdirSync(gone, { recursive: true });
+	writeFileSync(
+		join(gone, "SKILL.md"),
+		"---\nname: epsilon\ndescription: Epsilon loses its source\n---\n\nBody\n",
+		"utf8",
+	);
+	await installSkill(gone, { mode: "link" });
+	rmSync(gone, { recursive: true, force: true });
+	const dangling = verifySkill("epsilon");
+	check(
+		"a dangling link names its missing target",
+		dangling.ok === false && /no longer exists/.test(dangling.error),
+		JSON.stringify(dangling),
+	);
+	const cleaned = await removeSkill("epsilon");
+	check("a dangling link can still be removed", cleaned.ok === true && isLink(join(root, "epsilon")) === false);
 }
 
 console.log("\nremove");
@@ -914,6 +1010,61 @@ console.log("\nmacOS: a same-second backup does not overwrite an earlier one");
 	check("the first backup exists", existsSync(first.backupPath), first.backupPath);
 	check("the second backup exists", existsSync(second.backupPath), second.backupPath);
 	check("they are different paths", first.backupPath !== second.backupPath, `${first.backupPath} vs ${second.backupPath}`);
+}
+
+console.log("\nupdate detection");
+{
+	// A real (local) bare repo stands in for GitHub: the test stays offline while still
+	// exercising the exact two calls the feature makes (rev-parse + ls-remote).
+	const remote = join(scratch, "fake-remote.git");
+	runGit(["init", "--bare", "-b", "main", remote], scratch);
+
+	const source = join(scratch, "repos", "zeta");
+	mkdirSync(source, { recursive: true });
+	writeFileSync(
+		join(source, "SKILL.md"),
+		"---\nname: zeta\ndescription: Zeta has an upstream\n---\n\nBody v1\n",
+		"utf8",
+	);
+	runGit(["init", "-b", "main"], source);
+	runGit([...GIT_ID, "add", "-A"], source);
+	runGit([...GIT_ID, "commit", "-m", "v1"], source);
+	runGit(["remote", "add", "origin", remote], source);
+	runGit(["push", "-u", "origin", "main"], source);
+
+	await installSkill(source, { mode: "link" });
+	const before = checkUpdates();
+	const rowBefore = before.rows.find((row) => row.name === "zeta");
+	check("a fresh link reports up to date", rowBefore?.status === "current", JSON.stringify(rowBefore));
+
+	// A second clone pushes one commit, so the linked checkout is genuinely behind.
+	const other = join(scratch, "repos", "zeta-other");
+	runGit(["clone", remote, other], scratch);
+	writeFileSync(
+		join(other, "SKILL.md"),
+		"---\nname: zeta\ndescription: Zeta has an upstream\n---\n\nBody v2\n",
+		"utf8",
+	);
+	runGit([...GIT_ID, "commit", "-am", "v2"], other);
+	runGit(["push", "origin", "main"], other);
+
+	const after = checkUpdates();
+	const rowAfter = after.rows.find((row) => row.name === "zeta");
+	check("a newer upstream commit is reported", rowAfter?.status === "behind", JSON.stringify(rowAfter));
+	check("the report names both commits", typeof rowAfter?.local === "string" && typeof rowAfter?.remote === "string");
+
+	process.env.DSH_UPDATE_CHECK = "0";
+	check("DSH_UPDATE_CHECK=0 disables the probes", checkUpdates().disabled === true);
+	delete process.env.DSH_UPDATE_CHECK;
+
+	const noUpstream = checkUpdates().rows.filter((row) => row.source === null);
+	check(
+		"every skill without a source is marked no-upstream",
+		noUpstream.every((row) => row.status === "no-upstream"),
+		JSON.stringify(noUpstream.slice(0, 2)),
+	);
+
+	await removeSkill("zeta");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);
